@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transparent RR-based screening for possible equine AF episodes.
 
-Version 0.1.0-screening. This is a review-prioritisation tool, not a diagnostic
+Version 0.2.0-screening. This is a review-prioritisation tool, not a diagnostic
 algorithm. Raw records are retained; physiological calculations use separate
 parsed and QC-labelled representations.
 """
@@ -21,7 +21,7 @@ import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
 
-VERSION = "0.1.0-screening"
+VERSION = "0.2.0-screening"
 TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
 
 
@@ -66,6 +66,19 @@ SETTINGS: dict[str, dict[str, Any]] = {
     "red_max_avb_score": {"value": 0.30, "units": "0-1", "explanation": "Maximum AVB-likelihood permitted for RED."},
     "minimum_window_coverage": {"value": 0.70, "units": "fraction", "explanation": "Minimum approximate RR coverage for AF scoring."},
     "minimum_residual_beats": {"value": 7, "units": "beats", "explanation": "Minimum usable non-AVB/non-artefact/non-pacing beats in a window."},
+    "long_context_window_s": {"value": 600.0, "units": "s", "explanation": "Context duration used to identify sustained rhythm changes that short windows may fragment."},
+    "long_context_step_s": {"value": 60.0, "units": "s", "explanation": "Time grid for sustained-context assessment."},
+    "long_candidate_min_duration_s": {"value": 600.0, "units": "s", "explanation": "Minimum duration for the separate sustained-context detector."},
+    "long_merge_gap_s": {"value": 180.0, "units": "s", "explanation": "Maximum brief low-evidence gap joined inside a sustained-context candidate."},
+    "long_score_threshold": {"value": 0.68, "units": "0-1", "explanation": "Per-window irregularity score counted as positive in sustained-context analysis."},
+    "long_score_density_threshold": {"value": 0.70, "units": "fraction", "explanation": "Required proportion of positive short windows within the long context."},
+    "long_score_mean_threshold": {"value": 0.75, "units": "0-1", "explanation": "Required mean irregularity score within the long context."},
+    "long_vendor_support_fraction": {"value": 0.40, "units": "fraction", "explanation": "Low sustained prevalence of non-default Televet beat codes used only as supporting evidence, never alone."},
+    "long_vendor_anchor_fraction": {"value": 0.75, "units": "fraction", "explanation": "Strong sustained prevalence of non-default Televet beat codes used to anchor high-priority long candidates."},
+    "long_vendor_anchor_min_duration_s": {"value": 300.0, "units": "s", "explanation": "Minimum duration of strong vendor-code support needed for a RED sustained-context candidate."},
+    "long_onset_lookback_s": {"value": 300.0, "units": "s", "explanation": "Maximum onset refinement before a strong sustained-context anchor while lower evidence remains present."},
+    "long_max_core_artifact_fraction": {"value": 0.15, "units": "fraction", "explanation": "Maximum impossible-RR/timestamp/error/pair artefact burden in sustained-context detection."},
+    "long_max_burst_fraction": {"value": 0.20, "units": "fraction", "explanation": "Maximum pacing-like beat fraction in sustained-context detection."},
     "recording_start_date": {"value": "", "units": "YYYY-MM-DD", "explanation": "Optional date for day/time output; blank preserves recording-day labels."},
 }
 
@@ -290,6 +303,10 @@ def label_beat_qc(beats: pd.DataFrame, markers: pd.DataFrame, s: dict[str, Any])
             pair[i : i + 2] = True
     b["QC_detector_pair_like"] = pair
     core_artifact = b["QC_impossible_RR"] | b["QC_timestamp_mismatch"] | b["QC_near_Televet_error"] | b["QC_detector_pair_like"]
+    b["QC_core_artefact"] = core_artifact
+    # Non-default Televet codes are retained as an ambiguous vendor signal.
+    # They remain conservative exclusions in the short-window detector, but
+    # are not equated with proven artefact in the sustained-context detector.
     b["QC_artefact_suspect"] = core_artifact | b["QC_nondefault_vendor_flag"]
 
     # AV block: integer-multiple long RR with stable pre/post non-error neighbours.
@@ -442,6 +459,8 @@ def rolling_windows(beats: pd.DataFrame, marker_intervals: pd.DataFrame, s: dict
     t = beats["Elapsed_s"].to_numpy(float)
     rr = beats["RR_ms"].to_numpy(float)
     artifact = beats["QC_artefact_suspect"].to_numpy(bool)
+    core_artifact = beats["QC_core_artefact"].to_numpy(bool)
+    vendor_flag = beats["QC_nondefault_vendor_flag"].to_numpy(bool)
     avb = beats["AVB_like"].to_numpy(bool)
     ect = beats["Isolated_ectopy_like"].to_numpy(bool)
     burst = beats["Burst_pacing"].to_numpy(bool)
@@ -458,8 +477,14 @@ def rolling_windows(beats: pd.DataFrame, marker_intervals: pd.DataFrame, s: dict
         raw_vals = rr[sl][keep_raw]
         keep_residual = ~artifact[sl] & ~avb[sl] & ~ect[sl] & ~burst[sl]
         residual_vals = rr[sl][keep_residual]
+        keep_long_raw = ~core_artifact[sl] & ~burst[sl]
+        keep_long_residual = ~core_artifact[sl] & ~avb[sl] & ~ect[sl] & ~burst[sl]
+        long_raw_vals = rr[sl][keep_long_raw]
+        long_residual_vals = rr[sl][keep_long_residual]
         raw_f = rr_features(raw_vals)
         res_f = rr_features(residual_vals)
+        long_raw_f = rr_features(long_raw_vals)
+        long_res_f = rr_features(long_residual_vals)
         count = hi - lo
         approx_coverage = min(1.0, float(np.nansum(rr[sl]) / 1000.0 / window)) if count else 0.0
         artefact_fraction = float(np.mean(artifact[sl])) if count else 1.0
@@ -470,13 +495,21 @@ def rolling_windows(beats: pd.DataFrame, marker_intervals: pd.DataFrame, s: dict
         else:
             marker_fraction = 0.0
         artefact_fraction = min(1.0, artefact_fraction + marker_fraction)
+        core_artefact_fraction = float(np.mean(core_artifact[sl])) if count else 1.0
+        vendor_flag_fraction = float(np.mean(vendor_flag[sl])) if count else 0.0
         avb_prop = float(np.mean(avb[sl])) if count else 0.0
         burst_prop = float(np.mean(burst[sl])) if count else 0.0
         raw_score, raw_support = score_features(raw_f, s)
         af_score, support = score_features(res_f, s)
+        long_raw_score, long_raw_support = score_features(long_raw_f, s)
+        long_score, long_support = score_features(long_res_f, s)
         residual_drop = max(0.0, raw_score - af_score)
         avb_score = min(1.0, 2.5 * avb_prop + 1.5 * residual_drop) if avb_prop > 0 else min(0.35, residual_drop)
+        long_residual_drop = max(0.0, long_raw_score - long_score)
+        long_avb_score = min(1.0, 2.5 * avb_prop + 1.5 * long_residual_drop) if avb_prop > 0 else min(0.35, long_residual_drop)
         eligible = approx_coverage >= s["minimum_window_coverage"] and len(residual_vals) >= s["minimum_residual_beats"]
+        long_eligible = approx_coverage >= s["minimum_window_coverage"] and len(long_residual_vals) >= s["minimum_residual_beats"]
+        long_positive = long_eligible and long_score >= s["long_score_threshold"] and long_support >= 3
         if not eligible:
             classification = "GREEN"
             reason = "insufficient coverage/usable beats"
@@ -501,8 +534,14 @@ def rolling_windows(beats: pd.DataFrame, marker_intervals: pd.DataFrame, s: dict
             **{f"Raw_{k}": v for k, v in raw_f.items()}, **{f"Residual_{k}": v for k, v in res_f.items()},
             "AVB_count": int(np.sum(avb[sl])), "AVB_fraction": avb_prop, "AVB_score": avb_score,
             "Artefact_fraction": artefact_fraction, "Marker_error_fraction": marker_fraction,
-            "Burst_fraction": burst_prop, "Raw_AF_score": raw_score, "AF_score": af_score,
-            "Support_measures": support, "Window_class": classification, "Window_reason": reason,
+            "Core_artefact_fraction": core_artefact_fraction, "Vendor_nondefault_fraction": vendor_flag_fraction,
+            "Burst_fraction": burst_prop, "Raw_AF_score": raw_score, "Raw_support_measures": raw_support,
+            "AF_score": af_score, "Support_measures": support,
+            "Long_raw_AF_score": long_raw_score, "Long_raw_support_measures": long_raw_support,
+            "Long_AF_score": long_score, "Long_support_measures": long_support, "Long_AVB_score": long_avb_score,
+            "Long_residual_beat_count": int(len(long_residual_vals)), "Long_window_eligible": bool(long_eligible),
+            "Long_window_positive": bool(long_positive), "Long_AF_score_eligible": long_score if long_eligible else np.nan,
+            "Window_class": classification, "Window_reason": reason,
         })
     return pd.DataFrame(rows)
 
@@ -589,13 +628,17 @@ def aggregate_episodes(beats: pd.DataFrame, windows: pd.DataFrame, bursts: pd.Da
         if burst_related: reasons.append("onset within 30 s after likely burst")
         rows.append({
             "Start_s": start, "End_s": end, "Duration_sec": duration, "Duration_min": duration / 60.0,
+            "Detection_mode": "Short-window",
             "AF_suspicion": "High review priority" if colour == "RED" else "Possible / indeterminate",
             "Colour": colour, "Mean_AF_score": float(ew.AF_score.mean()) if len(ew) else np.nan,
             "Max_AF_score": float(ew.AF_score.max()) if len(ew) else np.nan,
             "RMSSD_ms": f["rmssd"], "Normalised_RMSSD": f["nrmssd"], "RR_CV": f["rr_cv"],
             "Robust_MAD_normalised": f["robust_mad"], "Successive_variability": f["norm_median_abs_diff"],
             "P_diff_gt10pct": f["p_diff_10"], "AVB_score": avb_score, "Number_AVB_like_intervals": avb_count,
-            "Artefact_fraction": artefact, "Burst_related": bool(burst_related), "Preceding_burst_end_s": burst_end,
+            "Artefact_fraction": artefact,
+            "Core_artefact_fraction": float(eb.QC_core_artefact.mean()) if len(eb) else 1.0,
+            "Vendor_nondefault_fraction": float(eb.QC_nondefault_vendor_flag.mean()) if len(eb) else 0.0,
+            "Burst_related": bool(burst_related), "Preceding_burst_end_s": burst_end,
             "Seconds_after_burst": seconds_after, "Reason_for_flag": "; ".join(reasons) or "composite residual irregularity",
             "Manual_review": "Pending", "Final_manual_classification": "", "Notes": "",
         })
@@ -607,6 +650,162 @@ def aggregate_episodes(beats: pd.DataFrame, windows: pd.DataFrame, bursts: pd.Da
     out.insert(2, "Start_date_time", [format_recording_time(x, raw, str(s["recording_start_date"])) for x in out.Start_s])
     out.insert(4, "End_date_time", [format_recording_time(x, raw, str(s["recording_start_date"])) for x in out.End_s])
     out["Preceding_burst_end"] = [format_recording_time(x, raw, str(s["recording_start_date"])) if np.isfinite(x) else "" for x in out.Preceding_burst_end_s]
+    return out
+
+
+def detect_sustained_context_episodes(
+    beats: pd.DataFrame,
+    windows: pd.DataFrame,
+    bursts: pd.DataFrame,
+    raw: pd.DataFrame,
+    s: dict[str, Any],
+) -> pd.DataFrame:
+    """Find long irregular periods without treating vendor codes as artefact.
+
+    Non-default Televet codes are proprietary and not interpreted as AF. They
+    are used only as sustained supporting evidence after independent RR
+    irregularity, coverage, core-QC and pacing requirements are met.
+    """
+
+    if windows.empty or beats.empty:
+        return pd.DataFrame()
+    step = float(s["long_context_step_s"])
+    first = float(windows.Window_center_s.min())
+    windows = windows.copy()
+    windows["Long_bin"] = np.floor((windows.Window_center_s - first) / step).astype(int)
+    minute = windows.groupby("Long_bin", as_index=False).agg(
+        Context_center_s=("Window_center_s", "median"),
+        Mean_long_score=("Long_AF_score_eligible", "mean"),
+        Long_score_density=("Long_window_positive", "mean"),
+        Mean_core_artefact=("Core_artefact_fraction", "mean"),
+        Mean_vendor_nondefault=("Vendor_nondefault_fraction", "mean"),
+        Mean_burst_fraction=("Burst_fraction", "mean"),
+        Mean_long_avb=("Long_AVB_score", "mean"),
+    )
+    context_bins = max(3, int(round(float(s["long_context_window_s"]) / step)))
+    vendor_bins = max(3, int(round(300.0 / step)))
+    min_periods = max(2, context_bins // 2)
+    for source, target in [
+        ("Mean_long_score", "Context_long_score"),
+        ("Long_score_density", "Context_score_density"),
+        ("Mean_core_artefact", "Context_core_artefact"),
+        ("Mean_burst_fraction", "Context_burst_fraction"),
+        ("Mean_long_avb", "Context_long_avb"),
+    ]:
+        minute[target] = minute[source].rolling(context_bins, center=True, min_periods=min_periods).mean()
+    minute["Context_vendor_nondefault"] = minute.Mean_vendor_nondefault.rolling(
+        vendor_bins, center=True, min_periods=max(2, vendor_bins // 2)
+    ).mean()
+
+    support = (
+        (minute.Context_long_score >= s["long_score_mean_threshold"])
+        & (minute.Context_score_density >= s["long_score_density_threshold"])
+        & (minute.Context_vendor_nondefault >= s["long_vendor_support_fraction"])
+        & (minute.Context_core_artefact <= s["long_max_core_artifact_fraction"])
+        & (minute.Context_burst_fraction <= s["long_max_burst_fraction"])
+    ).to_numpy(bool)
+    anchor = support & (minute.Context_vendor_nondefault.to_numpy(float) >= s["long_vendor_anchor_fraction"])
+    times = minute.Context_center_s.to_numpy(float)
+    groups = _groups_from_mask(times, support, float(s["long_merge_gap_s"]) + step)
+    rows = []
+    for low_left, low_right, idx in groups:
+        low_start = max(0.0, low_left - step / 2.0)
+        low_end = low_right + step / 2.0
+        if low_end - low_start < float(s["long_candidate_min_duration_s"]):
+            continue
+        anchor_idx = idx[anchor[idx]]
+        strong_anchor = False
+        anchor_start = np.nan
+        if len(anchor_idx):
+            anchor_groups = np.split(anchor_idx, np.flatnonzero(np.diff(times[anchor_idx]) > step * 1.5) + 1)
+            qualifying = [
+                group for group in anchor_groups
+                if len(group) and times[group[-1]] - times[group[0]] + step >= float(s["long_vendor_anchor_min_duration_s"])
+            ]
+            if qualifying:
+                strongest = max(qualifying, key=lambda group: times[group[-1]] - times[group[0]])
+                strong_anchor = True
+                anchor_start = float(times[strongest[0]])
+        start = max(low_start, anchor_start - float(s["long_onset_lookback_s"])) if strong_anchor else low_start
+        end = low_end
+        ew = windows[(windows.Window_center_s >= start) & (windows.Window_center_s <= end)]
+        eb = beats[(beats.Elapsed_s >= start) & (beats.Elapsed_s <= end)]
+        usable = eb[~(eb.QC_core_artefact | eb.AVB_like | eb.Isolated_ectopy_like | eb.Burst_pacing)]
+        f = rr_features(usable.RR_ms.to_numpy(float))
+        colour = "RED" if strong_anchor else "YELLOW"
+        preceding = bursts[bursts.End_s <= start].tail(1)
+        if len(preceding):
+            burst_end = float(preceding.iloc[0].End_s)
+            seconds_after = start - burst_end
+            burst_related = seconds_after <= 30.0
+        else:
+            burst_end, seconds_after, burst_related = np.nan, np.nan, False
+        vendor_fraction = float(eb.QC_nondefault_vendor_flag.mean()) if len(eb) else 0.0
+        core_fraction = float(eb.QC_core_artefact.mean()) if len(eb) else 1.0
+        reasons = [
+            "sustained irregularity across 10-minute context",
+            f"non-default Televet code fraction {vendor_fraction:.0%} (supporting evidence only)",
+            "low core artefact and pacing burden",
+        ]
+        if not strong_anchor:
+            reasons.append("no prolonged strong vendor-code anchor; classified YELLOW")
+        rows.append({
+            "Episode_ID": "",
+            "Start_s": start,
+            "Start_date_time": format_recording_time(start, raw, str(s["recording_start_date"])),
+            "End_s": end,
+            "End_date_time": format_recording_time(end, raw, str(s["recording_start_date"])),
+            "Duration_sec": end - start,
+            "Duration_min": (end - start) / 60.0,
+            "Detection_mode": "Sustained-context",
+            "AF_suspicion": "High review priority" if colour == "RED" else "Possible / indeterminate",
+            "Colour": colour,
+            "Mean_AF_score": float(ew.Long_AF_score.mean()) if len(ew) else np.nan,
+            "Max_AF_score": float(ew.Long_AF_score.max()) if len(ew) else np.nan,
+            "RMSSD_ms": f["rmssd"],
+            "Normalised_RMSSD": f["nrmssd"],
+            "RR_CV": f["rr_cv"],
+            "Robust_MAD_normalised": f["robust_mad"],
+            "Successive_variability": f["norm_median_abs_diff"],
+            "P_diff_gt10pct": f["p_diff_10"],
+            "AVB_score": float(ew.Long_AVB_score.mean()) if len(ew) else np.nan,
+            "Number_AVB_like_intervals": int(eb.AVB_like.sum()) if len(eb) else 0,
+            "Artefact_fraction": core_fraction,
+            "Core_artefact_fraction": core_fraction,
+            "Vendor_nondefault_fraction": vendor_fraction,
+            "Burst_related": bool(burst_related),
+            "Preceding_burst_end_s": burst_end,
+            "Seconds_after_burst": seconds_after,
+            "Reason_for_flag": "; ".join(reasons),
+            "Manual_review": "Pending",
+            "Final_manual_classification": "",
+            "Notes": "",
+            "Preceding_burst_end": format_recording_time(burst_end, raw, str(s["recording_start_date"])) if np.isfinite(burst_end) else "",
+        })
+    return pd.DataFrame(rows)
+
+
+def combine_episode_tables(short: pd.DataFrame, sustained: pd.DataFrame) -> pd.DataFrame:
+    """Prefer a sustained candidate over short fragments contained within it."""
+
+    if sustained.empty:
+        out = short.copy()
+    elif short.empty:
+        out = sustained.copy()
+    else:
+        keep = []
+        for _, episode in short.iterrows():
+            duration = max(float(episode.End_s - episode.Start_s), 1e-9)
+            overlap = sustained.apply(
+                lambda long: max(0.0, min(float(episode.End_s), float(long.End_s)) - max(float(episode.Start_s), float(long.Start_s))),
+                axis=1,
+            ).max()
+            keep.append(float(overlap) / duration < 0.50)
+        out = pd.concat([short.loc[keep], sustained], ignore_index=True, sort=False)
+    if out.empty:
+        return out
+    out = out.sort_values("Start_s").reset_index(drop=True)
+    out["Episode_ID"] = [f"E{i:03d}" for i in range(1, len(out) + 1)]
     return out
 
 
@@ -637,7 +836,13 @@ def select_plot_segments(beats: pd.DataFrame, windows: pd.DataFrame, episodes: p
         c = float((bursts.iloc[0].Start_s + bursts.iloc[0].End_s) / 2); segments.append(("likely_burst_pacing", c - 45, c + 45))
     if len(episodes):
         top = episodes.sort_values("Max_AF_score", ascending=False).iloc[0]
-        segments.append(("top_irregular_candidate", float(top.Start_s) - 45, float(top.End_s) + 45))
+        if float(top.End_s - top.Start_s) > 300 and len(windows):
+            inside = windows[(windows.Window_center_s >= top.Start_s) & (windows.Window_center_s <= top.End_s)]
+            score_column = "Long_AF_score" if "Long_AF_score" in inside else "AF_score"
+            center = float(inside.sort_values(score_column, ascending=False).iloc[0].Window_center_s) if len(inside) else float((top.Start_s + top.End_s) / 2)
+            segments.append(("top_irregular_candidate", center - 45, center + 45))
+        else:
+            segments.append(("top_irregular_candidate", float(top.Start_s) - 45, float(top.End_s) + 45))
     elif len(windows):
         top = windows.sort_values("AF_score", ascending=False).iloc[0]
         c = float(top.Window_center_s); segments.append(("highest_residual_irregularity", c - 45, c + 45))
@@ -736,7 +941,9 @@ def analyze(input_path: Path, output_dir: Path, overrides: dict[str, Any] | None
     beats["Burst_pacing"] = burst_mask
     beats["Irregularity_support"] = beat_irregularity_support(beats, s)
     windows = rolling_windows(beats, marker_int, s)
-    episodes = aggregate_episodes(beats, windows, bursts, raw, s)
+    short_episodes = aggregate_episodes(beats, windows, bursts, raw, s)
+    sustained_episodes = detect_sustained_context_episodes(beats, windows, bursts, raw, s)
+    episodes = combine_episode_tables(short_episodes, sustained_episodes)
     dropouts = dropout_table(beats, s)
 
     # Add human-readable times to key tables.
@@ -761,6 +968,7 @@ def analyze(input_path: Path, output_dir: Path, overrides: dict[str, Any] | None
         "Timestamp_RR_mismatches": int(beats.QC_timestamp_mismatch.sum()),
         "Likely_AVB_intervals": int(beats.AVB_like.sum()),
         "Likely_pacing_bursts": int(len(bursts)),
+        "Sustained_context_candidates": int((episodes.Detection_mode == "Sustained-context").sum()) if len(episodes) and "Detection_mode" in episodes else 0,
         "Major_dropout_periods": int(len(dropouts)),
         "Major_dropout_duration_s": float(dropouts.Duration_s.sum()) if len(dropouts) else 0.0,
         "RED_candidates": int((episodes.Colour == "RED").sum()) if len(episodes) else 0,
@@ -776,6 +984,7 @@ def analyze(input_path: Path, output_dir: Path, overrides: dict[str, Any] | None
     windows.to_csv(output_dir / "rolling_windows.csv", index=False)
     windows[windows.Window_class.isin(["RED", "YELLOW"])].to_csv(output_dir / "candidate_windows.csv", index=False)
     episodes.to_csv(output_dir / "episodes.csv", index=False)
+    sustained_episodes.to_csv(output_dir / "sustained_context_candidates.csv", index=False)
     bursts.to_csv(output_dir / "pacing_bursts.csv", index=False)
     marker_int.to_csv(output_dir / "televet_error_clusters.csv", index=False)
     dropouts.to_csv(output_dir / "dropouts.csv", index=False)

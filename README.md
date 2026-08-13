@@ -1,8 +1,10 @@
 # Televet RR screening — Streamlit app
 
-Version: **0.1.0-screening / 0.2.0 web interface prototype**
+Version: **0.2.0-screening / 0.3.0 web interface**
 
 This app turns an original Televet RR TXT export into a short list of timestamps for manual ECG review. It is a screening and review-prioritisation tool, not an AF diagnostic system.
+
+The detector has two transparent layers: 30-second rolling windows for short candidates and a 10-minute sustained-context layer for long rhythm changes. The latter prevents hours-long irregular rhythms from being fragmented into isolated seconds. Proprietary non-default Televet beat codes are retained as ambiguous supporting evidence; they never create a candidate without independent sustained RR irregularity and low core artefact/pacing burden.
 
 ## User workflow
 
@@ -73,4 +75,3 @@ python -m unittest tests/test_app_utils.py
 ## Scientific limitation
 
 Calito contained no AF but generated multiple RED/YELLOW screening flags. The interface therefore consistently uses “review priority” and “flagged interval,” never confirmed AF. Threshold changes must be evaluated with manually labelled recordings from multiple horses.
-

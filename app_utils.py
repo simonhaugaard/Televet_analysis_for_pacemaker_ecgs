@@ -22,7 +22,7 @@ from televet_af_screen import VERSION, analyze
 
 
 ALLOWED_SUFFIXES = {".txt", ".csv", ".tsv"}
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 
 
 def safe_stem(filename: str) -> str:
@@ -55,7 +55,7 @@ def build_html_report(summary: dict[str, Any], episodes: pd.DataFrame, horse_nam
 
     display = episodes.copy()
     wanted = [
-        "Episode_ID", "Start_date_time", "End_date_time", "Duration_sec",
+        "Episode_ID", "Start_date_time", "End_date_time", "Duration_sec", "Detection_mode",
         "Colour", "Mean_AF_score", "RMSSD_ms", "Normalised_RMSSD",
         "RR_CV", "AVB_score", "Artefact_fraction", "Burst_related",
         "Seconds_after_burst", "Reason_for_flag",
@@ -82,7 +82,7 @@ tr:has(td:nth-child(5)){{background:#fff}} footer{{margin-top:24px;color:#5d6678
 <div class="card"><div>Recording duration</div><div class="value">{_duration_text(summary.get('Recording_duration_s'))}</div></div>
 <div class="card"><div>RED candidates</div><div class="value">{summary.get('RED_candidates', 0)}</div></div>
 <div class="card"><div>YELLOW candidates</div><div class="value">{summary.get('YELLOW_candidates', 0)}</div></div>
-<div class="card"><div>Longest flag</div><div class="value">{float(summary.get('Longest_suspected_AF_episode_s', 0)):.1f} s</div></div>
+<div class="card"><div>Longest flag</div><div class="value">{_duration_text(summary.get('Longest_suspected_AF_episode_s', 0))}</div></div>
 </div>
 <h2>Candidate episodes</h2>{table}
 <footer>Generated {generated} with web interface {APP_VERSION} and screening engine {html.escape(VERSION)}. Confirm every candidate in the original Televet ECG.</footer>
