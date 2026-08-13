@@ -146,7 +146,7 @@ if result:
     c1.metric("Recording duration", duration_label(summary.get("Recording_duration_s")))
     c2.metric("RED", int(summary.get("RED_candidates", 0)))
     c3.metric("YELLOW", int(summary.get("YELLOW_candidates", 0)))
-    c4.metric("Longest flag", f"{float(summary.get('Longest_suspected_AF_episode_s', 0)):.1f} s")
+    c4.metric("Longest flag", duration_label(summary.get("Longest_suspected_AF_episode_s", 0)))
     c5.metric("Likely pacing periods", int(summary.get("Likely_pacing_bursts", 0)))
 
     if episodes.empty:
@@ -165,9 +165,9 @@ if result:
             priorities = st.multiselect("Show priority", ["RED", "YELLOW", "GREEN"], default=["RED", "YELLOW"])
             display = episodes[episodes["Colour"].isin(priorities)].copy()
             columns = [
-                "Episode_ID", "Start_date_time", "End_date_time", "Duration_sec", "Colour",
+                "Episode_ID", "Start_date_time", "End_date_time", "Duration_sec", "Detection_mode", "Colour",
                 "Mean_AF_score", "RMSSD_ms", "Normalised_RMSSD", "RR_CV", "AVB_score",
-                "Artefact_fraction", "Burst_related", "Seconds_after_burst", "Reason_for_flag",
+                "Artefact_fraction", "Vendor_nondefault_fraction", "Burst_related", "Seconds_after_burst", "Reason_for_flag",
             ]
             display = display[[column for column in columns if column in display.columns]]
             st.dataframe(display.style.apply(episode_style, axis=1), hide_index=True, width="stretch", height=520)
@@ -262,6 +262,8 @@ if result:
         st.markdown(
             """
 This is an interpretable RR-based screening workflow for equine recordings. It combines several variability measures and separately assesses AV-block-like intervals, likely pacing and QC artefact. It deliberately avoids black-box machine learning.
+
+Version 0.2 adds a sustained-context screen for long rhythm changes. Non-default Televet beat codes are proprietary and are never interpreted as AF by themselves; they can only support a long candidate when independent RR irregularity is sustained and core artefact/pacing burden is low.
 
 Important limitations:
 
